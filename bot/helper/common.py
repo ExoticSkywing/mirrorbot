@@ -1,3 +1,4 @@
+from ast import literal_eval
 from aiofiles.os import path as aiopath, remove, makedirs, listdir
 from aiofiles import open as aiopen
 from asyncio import sleep, gather
@@ -11,6 +12,7 @@ from collections import Counter
 from copy import deepcopy
 from natsort import natsorted
 
+
 from .. import (
     user_data,
     multi_tags,
@@ -22,11 +24,15 @@ from .. import (
     cpu_eater_lock,
     intervals,
     DOWNLOAD_DIR,
-    cores,
 )
 from ..core.config_manager import Config
 from ..core.telegram_manager import TgClient
-from .ext_utils.bot_utils import new_task, sync_to_async, get_size_bytes
+from .ext_utils.bot_utils import (
+    new_task,
+    sync_to_async,
+    get_size_bytes,
+    get_ffmpeg_cores,
+)
 from .ext_utils.bulk_links import extract_bulk_links
 from .mirror_leech_utils.gdrive_utils.list import GoogleDriveList
 from .mirror_leech_utils.rclone_utils.list import RcloneList
@@ -57,6 +63,7 @@ from .ext_utils.media_utils import (
 )
 from .telegram_helper.message_utils import (
     send_message,
+    send_rich_message,
     send_status_message,
     get_tg_link_message,
     temp_download,
@@ -102,6 +109,7 @@ class TaskConfig:
         self.is_buzzheavier = False
         self.is_gofile = False
         self.equal_splits = False
+        self.split_ext_suffix = False
         self.user_transmission = False
         self.hybrid_leech = False
         self.extract = False
@@ -232,7 +240,7 @@ class TaskConfig:
             self.user_dict.get("USER_TRANSMISSION")
             or Config.USER_TRANSMISSION
             and "USER_TRANSMISSION" not in self.user_dict
-        )
+        ) and TgClient.user is not None
 
         if self.user_dict.get("UPLOAD_PATHS", False):
             if self.up_dest in self.user_dict["UPLOAD_PATHS"]:
@@ -276,6 +284,12 @@ class TaskConfig:
         default_upload = (
             self.user_dict.get("DEFAULT_UPLOAD", "") or Config.DEFAULT_UPLOAD
         )
+        if self.is_leech:
+            if self.up_dest == "gf" or self.up_dest.startswith(("bh:", "mt:bh:")) or self.up_dest == "bh":
+                raise ValueError(
+                    "GoFile/BuzzHeavier uploads are mirror-only, use /mirror instead of leech!"
+                )
+            default_upload = ""
         if (
             default_upload == "bh"
             or self.up_dest == "bh"
@@ -387,7 +401,7 @@ class TaskConfig:
             if self.bot_trans:
                 self.user_transmission = False
                 self.hybrid_leech = False
-            if self.user_trans:
+            if self.user_trans and TgClient.user is not None:
                 self.user_transmission = True
             if self.up_dest:
                 if not isinstance(self.up_dest, int):
@@ -395,10 +409,10 @@ class TaskConfig:
                         self.up_dest = self.up_dest.replace("b:", "", 1)
                         self.user_transmission = False
                         self.hybrid_leech = False
-                    elif self.up_dest.startswith("u:"):
+                    elif self.up_dest.startswith("u:") and TgClient.user is not None:
                         self.up_dest = self.up_dest.replace("u:", "", 1)
                         self.user_transmission = True
-                    elif self.up_dest.startswith("h:"):
+                    elif self.up_dest.startswith("h:") and TgClient.user is not None:
                         self.up_dest = self.up_dest.replace("h:", "", 1)
                         self.user_transmission = True
                         self.hybrid_leech = (
@@ -513,6 +527,12 @@ class TaskConfig:
                 or Config.EQUAL_SPLITS
                 and "EQUAL_SPLITS" not in self.user_dict
             )
+            self.split_ext_suffix = (
+                self.split_ext_suffix
+                or self.user_dict.get("SPLIT_EXT_SUFFIX")
+                or Config.SPLIT_EXT_SUFFIX
+                and "SPLIT_EXT_SUFFIX" not in self.user_dict
+            )
             self.max_split_size = (
                 TgClient.MAX_SPLIT_SIZE
                 if self.user_transmission and TgClient.IS_PREMIUM_USER
@@ -553,7 +573,7 @@ class TaskConfig:
                     if self.clone_dump_chats.startswith(
                         "["
                     ) and self.clone_dump_chats.endswith("]"):
-                        self.clone_dump_chats = eval(self.clone_dump_chats)
+                        self.clone_dump_chats = literal_eval(self.clone_dump_chats)
                     else:
                         self.clone_dump_chats = [self.clone_dump_chats]
                 temp_dict = {}
@@ -593,10 +613,10 @@ class TaskConfig:
         await sleep(7)
         if not self.multi_tag and self.multi > 1:
             self.multi_tag = token_urlsafe(3)
-            multi_tags.add(self.multi_tag)
+            multi_tags[self.multi_tag] = self.user_id
         elif self.multi <= 1:
             if self.multi_tag in multi_tags:
-                multi_tags.discard(self.multi_tag)
+                del multi_tags[self.multi_tag]
             return
         if self.multi_tag and self.multi_tag not in multi_tags:
             await send_message(
@@ -668,7 +688,7 @@ class TaskConfig:
             msg = " ".join(b_msg)
             if len(self.bulk) > 2:
                 self.multi_tag = token_urlsafe(3)
-                multi_tags.add(self.multi_tag)
+                multi_tags[self.multi_tag] = self.user_id
                 msg += f"\nCancel Multi: <code>/{BotCommands.CancelTaskCommand[1]} {self.multi_tag}</code>"
             nextmsg = await send_message(self.message, msg)
             if self.message.from_user:
@@ -764,7 +784,7 @@ class TaskConfig:
                 cmd = [
                     "taskset",
                     "-c",
-                    f"{cores}",
+                    get_ffmpeg_cores(),
                     "ffmpeg",
                     "-hide_banner",
                     "-loglevel",
@@ -1235,7 +1255,7 @@ class TaskConfig:
                     split_size = self.split_size
                 if not self.as_doc and (await get_document_type(f_path))[0]:
                     self.progress = True
-                    res = await ffmpeg.split(f_path, file_, parts, split_size)
+                    res = await ffmpeg.split(f_path, file_, parts, split_size, self.split_ext_suffix)
                 else:
                     self.progress = False
                     res = await split_file(f_path, split_size, self)
